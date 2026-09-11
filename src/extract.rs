@@ -1,16 +1,31 @@
 use anyhow::{Context, Result};
 use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct ExtractResult {
     pub url: String,
     pub title: String,
     pub content: String,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -240,50 +255,181 @@ async fn fetch_url(
     Err(anyhow::anyhow!("Failed to fetch {}: {}", url, last_error))
 }
 
+/// Build a reqwest client, optionally bound to a proxy URL.
+fn build_client(timeout_secs: u64, proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(timeout_secs + 5));
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    }
+    Ok(builder.build()?)
+}
+
+/// Pick a non-empty string field from a trafilatura JSON object.
+fn opt_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    let s = v.get(key)?.as_str()?.trim();
+    if s.is_empty() || s == "N/A" || s == "None" {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Pick a list field (or comma-separated string) from trafilatura JSON.
+fn opt_list(v: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    match v.get(key) {
+        Some(serde_json::Value::Array(items)) => {
+            let out: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "N/A")
+                .map(String::from)
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        Some(serde_json::Value::String(s)) => {
+            let out: Vec<String> = s
+                .split(',')
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty() && *p != "N/A")
+                .map(String::from)
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Extract the main article text and metadata from HTML using the `trafilatura`
+/// CLI (reads HTML on stdin, returns JSON with `text` and metadata fields).
+async fn trafilatura_extract(html: &str) -> Result<serde_json::Value> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let bin = std::env::var("WEB_TOOLS_TRAFILATURA_BIN")
+        .unwrap_or_else(|_| "trafilatura".to_string());
+    let mut child = tokio::process::Command::new(&bin)
+        .args(["--json", "--no-comments", "--with-metadata"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to run {bin} (is trafilatura installed?)"))?;
+
+    let mut stdin = child.stdin.take().context("trafilatura stdin unavailable")?;
+    stdin.write_all(html.as_bytes()).await?;
+    drop(stdin); // EOF
+
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        anyhow::bail!("trafilatura exited with {}", out.status);
+    }
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .context("trafilatura returned invalid JSON")?;
+    Ok(value)
+}
+
 /// Extract content from multiple URLs in parallel.
-/// Concurrency is limited by `parallel_max` (via semaphore).
+///
+/// When `proxies` is non-empty, one client per proxy is created and URLs are
+/// assigned round-robin so a single proxy is not hammered. Concurrency is
+/// limited by `parallel_max` (via semaphore). With `article` set, the main
+/// article text is extracted via trafilatura (falls back to the built-in
+/// markdown converter if trafilatura is unavailable or fails).
 pub async fn extract(
     urls: Vec<String>,
     timeout_secs: u64,
     json: bool,
     max_retries: u32,
     parallel_max: usize,
+    proxies: Vec<String>,
+    article: bool,
 ) -> Result<()> {
-    let parallel_max = parallel_max.max(1);
+    let clients: Vec<Arc<reqwest::Client>> = if proxies.is_empty() {
+        vec![Arc::new(build_client(timeout_secs, None)?)]
+    } else {
+        proxies
+            .iter()
+            .map(|p| build_client(timeout_secs, Some(p)).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let parallel_max = if proxies.is_empty() {
+        parallel_max.max(1)
+    } else {
+        parallel_max.min(clients.len()).max(1)
+    };
     let semaphore = Arc::new(Semaphore::new(parallel_max));
-
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(timeout_secs + 5))
-        .build()?;
+    let counter = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
 
     for url in &urls {
-        let client = client.clone();
+        let idx = counter.fetch_add(1, Ordering::SeqCst) % clients.len();
+        let client = Arc::clone(&clients[idx]);
         let url = url.clone();
         let sem = Arc::clone(&semaphore);
         let timeout = timeout_secs;
         let retries = max_retries;
+        let article_mode = article;
 
         handles.push(tokio::spawn(async move {
             // Acquire permit — limits concurrent in-flight requests
             let _permit = sem.acquire().await.expect("Semaphore closed");
             match fetch_url(&client, &url, timeout, retries).await {
                 Ok(html) => {
-                    let (title, content) = html_to_markdown(&html);
-                    ExtractResult {
-                        url,
-                        title,
-                        content,
-                        error: None,
+                    let (builtin_title, content) = html_to_markdown(&html);
+                    if !article_mode {
+                        return ExtractResult {
+                            url,
+                            title: builtin_title,
+                            content,
+                            ..Default::default()
+                        };
+                    }
+                    match trafilatura_extract(&html).await {
+                        Ok(v) => {
+                            let text = v
+                                .get("text")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if text.trim().is_empty() {
+                                return ExtractResult {
+                                    url,
+                                    title: builtin_title,
+                                    content,
+                                    ..Default::default()
+                                };
+                            }
+                            ExtractResult {
+                                title: opt_str(&v, "title").unwrap_or(builtin_title),
+                                content: text,
+                                author: opt_str(&v, "author"),
+                                date: opt_str(&v, "date"),
+                                description: opt_str(&v, "excerpt"),
+                                site: opt_str(&v, "source-hostname")
+                                    .or_else(|| opt_str(&v, "hostname")),
+                                categories: opt_list(&v, "categories"),
+                                tags: opt_list(&v, "tags"),
+                                language: opt_str(&v, "language"),
+                                url,
+                                ..Default::default()
+                            }
+                        }
+                        Err(_) => ExtractResult {
+                            url,
+                            title: builtin_title,
+                            content,
+                            ..Default::default()
+                        },
                     }
                 }
                 Err(e) => ExtractResult {
                     url,
-                    title: String::new(),
-                    content: String::new(),
                     error: Some(format!("{:#}", e)),
+                    ..Default::default()
                 },
             }
         }));
@@ -296,9 +442,8 @@ pub async fn extract(
             Err(e) => {
                 all_results.push(ExtractResult {
                     url: "unknown".to_string(),
-                    title: String::new(),
-                    content: String::new(),
                     error: Some(format!("Task panicked: {}", e)),
+                    ..Default::default()
                 });
             }
         }

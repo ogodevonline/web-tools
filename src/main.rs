@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 mod search;
 mod extract;
@@ -78,6 +78,18 @@ enum Commands {
         /// Parallel requests count (all URLs run concurrently, this limits max in-flight)
         #[arg(short, long, default_value = "10")]
         parallel: usize,
+
+        /// Proxy URL, repeatable, e.g. http://user:pass@host:port
+        #[arg(short = 'x', long = "proxy")]
+        proxy: Vec<String>,
+
+        /// File with one proxy URL per line (can be combined with --proxy)
+        #[arg(long)]
+        proxy_file: Option<String>,
+
+        /// Extract only the main article text (via trafilatura, if installed)
+        #[arg(long)]
+        article: bool,
     },
 }
 
@@ -123,8 +135,22 @@ async fn main() -> Result<()> {
             json,
             retry,
             parallel,
+            proxy,
+            proxy_file,
+            article,
         } => {
-            extract::extract(urls, timeout, json, retry, parallel).await?;
+            let mut proxies = proxy;
+            if let Some(path) = proxy_file {
+                let content = std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read proxy file {path}"))?;
+                for line in content.lines() {
+                    let line = line.trim();
+                    if !line.is_empty() && !line.starts_with('#') {
+                        proxies.push(line.to_string());
+                    }
+                }
+            }
+            extract::extract(urls, timeout, json, retry, parallel, proxies, article).await?;
         }
     }
 
